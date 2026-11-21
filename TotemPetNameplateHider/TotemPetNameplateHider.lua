@@ -1,4 +1,4 @@
--- TPNH 1.4.2. Legacy WoW 1.12 / OctoWoW 1.17; Lua 5.0-compatible.
+-- TPNH 1.5.3. Legacy WoW 1.12 / OctoWoW 1.17; Lua 5.0-compatible.
 local addon=CreateFrame('Frame')
 local totemNames={'Searing Totem','Magma Totem','Fire Nova Totem','Stoneclaw Totem','Stoneskin Totem','Earthbind Totem','Strength of Earth Totem','Tremor Totem','Healing Stream Totem','Mana Spring Totem','Mana Tide Totem','Poison Cleansing Totem','Disease Cleansing Totem','Fire Resistance Totem','Frost Resistance Totem','Nature Resistance Totem','Grounding Totem','Windfury Totem','Grace of Air Totem','Windwall Totem','Sentry Totem','Flametongue Totem','Tranquil Air Totem'}
 local knownTotems,learned,hidden={},{},{}
@@ -54,13 +54,17 @@ local function shouldHide(n)
  if TPNH_DB and TPNH_DB.exclude and TPNH_DB.exclude[n] then return false end
  local db=TPNH_DB or {}
  if db.totems~=false and isTotem(n) then return true end
- if db.pets~=false and (learned[n] or (db.include and db.include[n])) then return true end
+ if db.include and db.include[n] then return true end
+ if db.pets~=false and learned[n] then return true end
  if db.nonpvp and nonpvpNames[n] then return true end
  if db.npcs and npcNames[n] and not playerNames[n] then return true end
  return false
 end
+-- Native 1.12 nameplates normally live directly under WorldFrame. Do not
+-- scan/hide UIParent windows: they may contain the same text as nameplates.
+local lastSamples={}
 local function collectText(f,depth,out)
- if depth>4 then return end
+ if depth>7 then return end
  if f.GetRegions then
   local r={f:GetRegions()}
   for _,v in ipairs(r) do
@@ -76,7 +80,7 @@ local function collectText(f,depth,out)
  end
 end
 local function hasBar(f,depth)
- if depth>4 then return false end
+ if depth>7 then return false end
  if f.GetObjectType and f:GetObjectType()=='StatusBar' then return true end
  if f.GetChildren then
   local c={f:GetChildren()}
@@ -84,73 +88,141 @@ local function hasBar(f,depth)
  end
  return false
 end
-local function plateSize(f)
- if not f.GetWidth or not f.GetHeight then return false end
- local w,h=f:GetWidth() or 0,f:GetHeight() or 0
- return w>=35 and w<=450 and h>=5 and h<=180
+-- Track modifications per plate. Never restore unrelated active nameplates.
+-- Do not change StatusBar alpha or its value: the legacy client owns health updates.
+local muted={}
+local plateObjects={}
+local function muteObject(o, owned)
+ if not o or not o.SetAlpha or not o.GetAlpha then return end
+ if not owned[o] then
+  local a=o:GetAlpha()
+  -- Only capture a nonzero baseline; 0 may be a value left by an earlier scan.
+  owned[o]=a
+ end
+ o:SetAlpha(0)
+end
+local function muteTree(f,depth,owned)
+ if depth>7 then return end
+ -- Hide parent for client builds that honor it; suppress visual regions as fallback.
+ -- Never write alpha directly to StatusBar objects.
+ if depth==0 then muteObject(f,owned) end
+ if f.GetRegions then
+  local r={f:GetRegions()}
+  for _,v in ipairs(r) do muteObject(v,owned) end
+ end
+ if f.GetChildren then
+  local c={f:GetChildren()}
+  for _,v in ipairs(c) do muteTree(v,depth+1,owned) end
+ end
+end
+local function restorePlate(f)
+ local owned=plateObjects[f]
+ if not owned then return end
+ for obj,alpha in pairs(owned) do
+  if obj and obj.SetAlpha then obj:SetAlpha(alpha) end
+ end
+ plateObjects[f]=nil
+ hidden[f]=nil
 end
 local function restoreHidden()
- for f,alpha in pairs(hidden) do
-  if f and f.SetAlpha then f:SetAlpha(alpha) end
-  hidden[f]=nil
- end
+ for f in pairs(plateObjects) do restorePlate(f) end
  lastStats={plates=0,matches=0,hidden=0}
 end
 local function scan()
- if TPNH_DB and TPNH_DB.enabled==false then
-  restoreHidden()
-  return
- end
+ if TPNH_DB and TPNH_DB.enabled==false then restoreHidden(); return end
  scanUnits()
- local seen={}
  local stats={plates=0,matches=0,hidden=0}
- -- WorldFrame children are the normal native nameplates; inspect a second wrapper level.
- local function inspect(f,depth)
-  if not f or seen[f] then return end
-  seen[f]=true
-  if plateSize(f) and hasBar(f,0) then
-   local strings={}
-   collectText(f,0,strings)
-   if table.getn(strings)>0 then
-    stats.plates=stats.plates+1
-    local match=false
-    for _,s in ipairs(strings) do if shouldHide(s) then match=true; break end end
-    if match then
-     stats.matches=stats.matches+1
-     if hidden[f]==nil then hidden[f]=f:GetAlpha() end
-     f:SetAlpha(0)
+ local samples={}
+ local current={}
+ if WorldFrame and WorldFrame.GetChildren then
+  local children={WorldFrame:GetChildren()}
+  for _,f in ipairs(children) do
+   local w=f.GetWidth and (f:GetWidth() or 0) or 0
+   local h=f.GetHeight and (f:GetHeight() or 0) or 0
+   if w>=25 and w<=550 and h>=4 and h<=240 and hasBar(f,0) then
+    local strings={}
+    collectText(f,0,strings)
+    if table.getn(strings)>0 then
+     stats.plates=stats.plates+1
+     -- Only the first detected label is used as the plate's name.
+     -- Other labels (level, status, etc.) must not cause a match.
+     local name=strings[1]
+     local match=shouldHide(name)
+     if table.getn(samples)<8 then
+      table.insert(samples,name..(match and ' [MATCH]' or ''))
+     end
+     if match then
+      stats.matches=stats.matches+1
+      current[f]=true
+      hidden[f]=true
+      if not plateObjects[f] then plateObjects[f]={} end
+      muteTree(f,0,plateObjects[f])
+     end
     end
    end
   end
-  if depth<2 and f.GetChildren then
-   local c={f:GetChildren()}
-   for _,v in ipairs(c) do inspect(v,depth+1) end
-  end
  end
- if WorldFrame and WorldFrame.GetChildren then
-  local c={WorldFrame:GetChildren()}
-  for _,v in ipairs(c) do inspect(v,0) end
- end
- -- UIParent fallback, restricted to one level to avoid touching unrelated panels.
- if UIParent and UIParent.GetChildren then
-  local c={UIParent:GetChildren()}
-  for _,v in ipairs(c) do inspect(v,0) end
- end
- -- Restore frames that have been reused or no longer match.
- for f,alpha in pairs(hidden) do
-  local strings={}
-  collectText(f,0,strings)
-  local match=false
-  for _,s in ipairs(strings) do if shouldHide(s) then match=true; break end end
-  if not match then f:SetAlpha(alpha); hidden[f]=nil end
+ -- Restore only plates that are no longer selected, never all matches.
+ for f in pairs(plateObjects) do
+  if not current[f] then restorePlate(f) end
  end
  for _ in pairs(hidden) do stats.hidden=stats.hidden+1 end
  lastStats=stats
+ lastSamples=samples
+end
+-- Diagnostic snapshot: examine actual alpha/visibility of nameplate components.
+local function stateOf(o)
+ if not o then return 'missing' end
+ local a=o.GetAlpha and o:GetAlpha() or -1
+ local shown=o.IsShown and o:IsShown() or false
+ local visible=o.IsVisible and o:IsVisible() or false
+ return 'alpha='..string.format('%.2f',a)..' shown='..(shown and 'Y' or 'N')..' visible='..(visible and 'Y' or 'N')
+end
+local function diagnosePlate(f)
+ msg('FRAME '..stateOf(f))
+ local bar=nil
+ local label=nil
+ local function walk(obj,d)
+  if d>7 then return end
+  if obj.GetObjectType and obj:GetObjectType()=='StatusBar' and not bar then bar=obj end
+  if obj.GetRegions then
+   local r={obj:GetRegions()}
+   for _,v in ipairs(r) do
+    if v.GetObjectType and v:GetObjectType()=='FontString' and v.GetText and v:GetText() and v:GetText()~='' and not label then label=v end
+   end
+  end
+  if obj.GetChildren then
+   local c={obj:GetChildren()}
+   for _,v in ipairs(c) do walk(v,d+1) end
+  end
+ end
+ walk(f,0)
+ msg('BAR '..stateOf(bar)..' | TEXT '..stateOf(label))
+end
+local function diagnoseMatches()
+ local count=0
+ if WorldFrame and WorldFrame.GetChildren then
+  local children={WorldFrame:GetChildren()}
+  for _,f in ipairs(children) do
+   local w=f.GetWidth and (f:GetWidth() or 0) or 0
+   local h=f.GetHeight and (f:GetHeight() or 0) or 0
+   if w>=25 and w<=550 and h>=4 and h<=240 and hasBar(f,0) then
+    local names={}; collectText(f,0,names)
+    if table.getn(names)>0 and shouldHide(names[1]) then
+     count=count+1
+     msg('DIAG '..count..': '..names[1])
+     diagnosePlate(f)
+     if count>=3 then break end
+    end
+   end
+  end
+ end
+ if count==0 then msg('No matching frames to diagnose.') end
 end
 local elapsed=0
 addon:SetScript('OnUpdate',function()
  elapsed=elapsed+(arg1 or 0)
- if elapsed<0.15 then return end
+ if elapsed<0.03 then return end
  elapsed=0
  scan()
 end)
@@ -195,11 +267,14 @@ SlashCmdList['TPNH']=function(input)
   debugMode=not debugMode
   msg('Debug '..(debugMode and 'ON' or 'OFF')..'. Use /tpnh inspect while nameplates are visible.')
  elseif cmd=='inspect' then
-  msg('Candidates with text: '..lastStats.plates..' | matches: '..lastStats.matches..' | hidden: '..lastStats.hidden)
-  if debugMode then msg('If candidates are 0 with visible nameplates, the client uses a different frame structure. Send this output for a targeted fix.') end
+  msg('WorldFrame plates: '..lastStats.plates..' | matches: '..lastStats.matches..' | hidden: '..lastStats.hidden)
+  if debugMode then for _,s in ipairs(lastSamples) do msg('Plate: '..s) end end
+  if debugMode then msg('MATCH means selected for suppression; hidden counts attempts, not confirmed invisible plates.') end
+ elseif cmd=='diagnose' then
+  diagnoseMatches()
  elseif cmd=='status' then
   local count=0 for _ in pairs(learned) do count=count+1 end
-  msg('v1.4.2 | enabled: '..((TPNH_DB.enabled==false) and 'OFF' or 'ON')..' | candidates: '..lastStats.plates..' | matches: '..lastStats.matches..' | hidden: '..lastStats.hidden..' | pet names: '..count)
+  msg('v1.5.2 | enabled: '..((TPNH_DB.enabled==false) and 'OFF' or 'ON')..' | candidates: '..lastStats.plates..' | matches: '..lastStats.matches..' | hidden: '..lastStats.hidden..' | pet names: '..count)
  elseif cmd=='config' or cmd=='settings' or cmd=='' then
   if settingsWindow then if settingsWindow:IsShown() then settingsWindow:Hide() else settingsWindow:Show() end end
  elseif cmd=='npcs' or cmd=='nonpvp' or cmd=='totems' or cmd=='pets' then
