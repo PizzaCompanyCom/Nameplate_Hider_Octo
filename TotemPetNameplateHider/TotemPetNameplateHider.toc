@@ -1,6 +1,6 @@
 ## Interface: 11200
 ## Title: Totem & Pet Nameplate Hider
 ## Notes: Legacy OctoWoW 1.17 nameplate filtering and settings
-## Version: 1.5.3
+## Version: 1.5.4
 ## SavedVariables: TPNH_DB
 TotemPetNameplateHider.lua

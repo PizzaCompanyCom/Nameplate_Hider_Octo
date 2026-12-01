@@ -1,10 +1,16 @@
--- TPNH 1.5.3. Legacy WoW 1.12 / OctoWoW 1.17; Lua 5.0-compatible.
+-- TPNH 1.5.4. Legacy WoW 1.12 / OctoWoW 1.17; Lua 5.0-compatible.
 local addon=CreateFrame('Frame')
 local totemNames={'Searing Totem','Magma Totem','Fire Nova Totem','Stoneclaw Totem','Stoneskin Totem','Earthbind Totem','Strength of Earth Totem','Tremor Totem','Healing Stream Totem','Mana Spring Totem','Mana Tide Totem','Poison Cleansing Totem','Disease Cleansing Totem','Fire Resistance Totem','Frost Resistance Totem','Nature Resistance Totem','Grounding Totem','Windfury Totem','Grace of Air Totem','Windwall Totem','Sentry Totem','Flametongue Totem','Tranquil Air Totem'}
 local knownTotems,learned,hidden={},{},{}
 local debugMode=false
 local npcNames, playerNames, nonpvpNames = {}, {}, {}
-local settingsWindow
+local settingsWindow, management, commandsWindow, refreshNames, placeLauncher
+local function initDB()
+ TPNH_DB=TPNH_DB or {}
+ TPNH_DB.include=TPNH_DB.include or {}
+ TPNH_DB.exclude=TPNH_DB.exclude or {}
+ if type(TPNH_DB.iconAngle)~="number" then TPNH_DB.iconAngle=225 end
+end
 local lastStats={plates=0,matches=0,hidden=0}
 local function norm(s)
  if type(s)~='string' then return nil end
@@ -226,22 +232,22 @@ addon:SetScript('OnUpdate',function()
  elapsed=0
  scan()
 end)
+addon:RegisterEvent('VARIABLES_LOADED')
 addon:RegisterEvent('PLAYER_ENTERING_WORLD')
 addon:RegisterEvent('UNIT_PET')
 addon:RegisterEvent('RAID_ROSTER_UPDATE')
 addon:RegisterEvent('PARTY_MEMBERS_CHANGED')
 addon:SetScript('OnEvent',function()
- if event=='PLAYER_ENTERING_WORLD' then
-  TPNH_DB=TPNH_DB or {}
-  TPNH_DB.include=TPNH_DB.include or {}
-  TPNH_DB.exclude=TPNH_DB.exclude or {}
-  if TPNH_DB.iconAngle==nil then TPNH_DB.iconAngle=225 end
+ if event=='VARIABLES_LOADED' or event=='PLAYER_ENTERING_WORLD' then
+  initDB()
+  if placeLauncher then placeLauncher() end
  end
  scanUnits()
 end)
 SLASH_TPNH1='/tpnh'
 SlashCmdList['TPNH']=function(input)
- local cmd,rest=string.match(input or '','^(%S+)%s*(.-)%s*$')
+ local _,_,cmd,rest=string.find(input or '','^%s*(%S+)%s*(.-)%s*$')
+ rest=rest or ''
  cmd=norm(cmd or '')
  TPNH_DB=TPNH_DB or {}
  TPNH_DB.include=TPNH_DB.include or {}
@@ -259,6 +265,19 @@ SlashCmdList['TPNH']=function(input)
    local n=norm(UnitName('target'))
    if n then TPNH_DB.include[n]=true; TPNH_DB.exclude[n]=nil; msg('Learned: '..UnitName('target')) end
   else msg('Target a pet or totem first.') end
+ elseif cmd=='list' then
+  for _,key in ipairs({'include','exclude'}) do
+   msg(key..':')
+   local names={}
+   for n in pairs(TPNH_DB[key]) do table.insert(names,n) end
+   table.sort(names)
+   if table.getn(names)==0 then msg('(empty)') end
+   for _,n in ipairs(names) do msg(n) end
+  end
+ elseif cmd=='manage' then
+  if management then management:Show() end
+ elseif cmd=='help' or cmd=='commands' then
+  if commandsWindow then commandsWindow:Show() end
  elseif cmd=='enable' or cmd=='disable' then
   TPNH_DB.enabled=(cmd=='enable')
   if not TPNH_DB.enabled then restoreHidden() end
@@ -274,7 +293,7 @@ SlashCmdList['TPNH']=function(input)
   diagnoseMatches()
  elseif cmd=='status' then
   local count=0 for _ in pairs(learned) do count=count+1 end
-  msg('v1.5.2 | enabled: '..((TPNH_DB.enabled==false) and 'OFF' or 'ON')..' | candidates: '..lastStats.plates..' | matches: '..lastStats.matches..' | hidden: '..lastStats.hidden..' | pet names: '..count)
+  msg('v1.5.4 | enabled: '..((TPNH_DB.enabled==false) and 'OFF' or 'ON')..' | candidates: '..lastStats.plates..' | matches: '..lastStats.matches..' | hidden: '..lastStats.hidden..' | pet names: '..count)
  elseif cmd=='config' or cmd=='settings' or cmd=='' then
   if settingsWindow then if settingsWindow:IsShown() then settingsWindow:Hide() else settingsWindow:Show() end end
  elseif cmd=='npcs' or cmd=='nonpvp' or cmd=='totems' or cmd=='pets' then
@@ -282,14 +301,15 @@ SlashCmdList['TPNH']=function(input)
   if val=='on' then TPNH_DB[cmd]=true elseif val=='off' then TPNH_DB[cmd]=false else msg('Usage: /tpnh '..cmd..' on/off'); return end
   msg(cmd..' '..val)
  else
-  msg('/tpnh config | enable | disable | status | debug | inspect | learn | add [name] | remove [name] | exclude [name]')
+  msg('Use /tpnh help for the full command list.')
  end
+ if refreshNames then refreshNames() end
 end
 
 -- Settings panel (legacy 1.12-compatible widgets, no modern Settings API).
 local panel=CreateFrame('Frame','TPNHSettingsWindow',UIParent)
 settingsWindow=panel
-panel:SetWidth(355); panel:SetHeight(315)
+panel:SetWidth(355); panel:SetHeight(350)
 panel:SetPoint('CENTER',UIParent,'CENTER',0,0)
 panel:SetFrameStrata('DIALOG')
 panel:SetMovable(true); panel:EnableMouse(true)
@@ -320,7 +340,7 @@ note:SetPoint('TOPLEFT',panel,'TOPLEFT',24,-214)
 note:SetText('Legacy API limitation: NPC and PvP filters work only for identified names. Unknown nameplates stay visible to protect player nameplates.')
 local help=CreateFrame('Button',nil,panel,'UIPanelButtonTemplate')
 help:SetWidth(135); help:SetHeight(24)
-help:SetPoint('BOTTOM',panel,'BOTTOM',0,20); help:SetText('Inspect Nameplates')
+help:SetPoint('BOTTOM',panel,'BOTTOM',0,48); help:SetText('Inspect Nameplates')
 help:SetScript('OnClick',function() msg('Candidates: '..lastStats.plates..' | matches: '..lastStats.matches..' | hidden: '..lastStats.hidden) end)
 panel:Hide()
 
@@ -341,7 +361,7 @@ local border=launcher:CreateTexture(nil,'OVERLAY')
 border:SetWidth(53); border:SetHeight(53)
 border:SetPoint('TOPLEFT',launcher,'TOPLEFT',0,0)
 border:SetTexture('Interface\\Minimap\\MiniMap-TrackingBorder')
-local function placeLauncher()
+placeLauncher=function()
  TPNH_DB=TPNH_DB or {}
  local a=TPNH_DB.iconAngle or 225
  local radians=a*math.pi/180
@@ -373,11 +393,11 @@ launcher:SetScript('OnClick',function()
 end)
 local dragging=false
 launcher:SetScript('OnDragStart',function() dragging=true end)
-launcher:SetScript('OnDragStop',function() dragging=false end)
+launcher:SetScript('OnDragStop',function() dragging=false; placeLauncher() end)
 launcher:SetScript('OnUpdate',function()
  if not dragging then return end
  local x,y=GetCursorPosition()
- local scale=UIParent:GetEffectiveScale()
+ local scale=Minimap:GetEffectiveScale()
  if scale and scale>0 then x=x/scale; y=y/scale end
  local mx,my=Minimap:GetCenter()
  if not mx or not my then return end
@@ -389,4 +409,85 @@ launcher:SetScript('OnUpdate',function()
  TPNH_DB.iconAngle=a*180/math.pi
  placeLauncher()
 end)
-placeLauncher()
+-- Initial placement without touching saved variables before VARIABLES_LOADED.
+launcher:SetPoint('CENTER',Minimap,'CENTER',-56.57,-56.57)
+
+-- Management and command reference use only legacy frame widgets.
+local function window(name,w,h,heading)
+ local f=CreateFrame('Frame',name,UIParent)
+ f:SetWidth(w); f:SetHeight(h); f:SetPoint('CENTER',UIParent,'CENTER',0,0)
+ f:SetFrameStrata('DIALOG'); f:SetMovable(true); f:EnableMouse(true)
+ f:RegisterForDrag('LeftButton')
+ f:SetScript('OnDragStart',function() this:StartMoving() end)
+ f:SetScript('OnDragStop',function() this:StopMovingOrSizing() end)
+ f:SetBackdrop({bgFile='Interface\\DialogFrame\\UI-DialogBox-Background',edgeFile='Interface\\DialogFrame\\UI-DialogBox-Border',tile=true,tileSize=32,edgeSize=32,insets={left=10,right=10,top=10,bottom=10}})
+ local t=f:CreateFontString(nil,'OVERLAY','GameFontNormalLarge'); t:SetPoint('TOP',f,'TOP',0,-20); t:SetText(heading)
+ local c=CreateFrame('Button',nil,f,'UIPanelCloseButton'); c:SetPoint('TOPRIGHT',f,'TOPRIGHT',-5,-5)
+ f:Hide(); return f
+end
+local function button(f,label,w,x,y,fn)
+ local b=CreateFrame('Button',nil,f,'UIPanelButtonTemplate'); b:SetWidth(w); b:SetHeight(24); b:SetPoint('TOPLEFT',f,'TOPLEFT',x,y); b:SetText(label); b:SetScript('OnClick',fn); return b
+end
+management=window('TPNHManagementWindow',440,410,'Nameplate Management')
+local mode='include'
+local page=1
+local rows={}
+local names={}
+local count=management:CreateFontString(nil,'OVERLAY','GameFontHighlightSmall'); count:SetPoint('BOTTOMLEFT',management,'BOTTOMLEFT',24,50)
+local entry=CreateFrame('EditBox','TPNHNameEntry',management,'InputBoxTemplate'); entry:SetWidth(380); entry:SetHeight(24); entry:SetPoint('TOPLEFT',management,'TOPLEFT',30,-80); entry:SetAutoFocus(false); entry:SetMaxLetters(120)
+local function addName(target)
+ initDB()
+ local n=norm(target and (safeExists('target') and UnitName('target')) or (not target and entry:GetText()))
+ if not n or n=='' then msg('Select a target or enter a name.'); return end
+ TPNH_DB[mode][n]=true; TPNH_DB[mode=='include' and 'exclude' or 'include'][n]=nil
+ entry:SetText(''); entry:ClearFocus(); page=1; refreshNames()
+end
+local hiddenTab=button(management,'Hidden Names',190,24,-48,function() mode='include'; page=1; refreshNames() end)
+local excludedTab=button(management,'Excluded Names',190,224,-48,function() mode='exclude'; page=1; refreshNames() end)
+button(management,'Add Name',185,24,-110,function() addName(false) end)
+button(management,'Add Target',185,224,-110,function() addName(true) end)
+entry:SetScript('OnEnterPressed',function() addName(false) end)
+entry:SetScript('OnEscapePressed',function() this:ClearFocus() end)
+for i=1,7 do
+ local index=i
+ local t=management:CreateFontString(nil,'OVERLAY','GameFontHighlight'); t:SetWidth(285); t:SetJustifyH('LEFT'); t:SetPoint('TOPLEFT',management,'TOPLEFT',26,-147-(i-1)*28)
+ local b=button(management,'Remove',85,328,-142-(i-1)*28,function()
+  local n=names[(page-1)*7+index]; if n then TPNH_DB[mode][n]=nil; refreshNames() end
+ end)
+ rows[i]={label=t,button=b}
+end
+refreshNames=function()
+ initDB(); names={}
+ for n,v in pairs(TPNH_DB[mode]) do if v then table.insert(names,n) end end
+ table.sort(names); local pages=math.max(1,math.ceil(table.getn(names)/7)); page=math.max(1,math.min(page,pages))
+ for i=1,7 do local n=names[(page-1)*7+i]; rows[i].label:SetText(n or ''); if n then rows[i].button:Show() else rows[i].button:Hide() end end
+ count:SetText((mode=='include' and 'Hidden' or 'Excluded')..': '..table.getn(names)..'   Page '..page..'/'..pages)
+end
+button(management,'Previous',90,24,-365,function() page=page-1; refreshNames() end)
+button(management,'Next',90,120,-365,function() page=page+1; refreshNames() end)
+StaticPopupDialogs['TPNH_CLEAR_NAMES']={text='Clear all names in the selected list?',button1='Clear',button2='Cancel',timeout=0,whileDead=1,hideOnEscape=1,OnAccept=function() if management.clearMode then TPNH_DB[management.clearMode]={}; refreshNames() end end}
+button(management,'Clear All',100,314,-365,function() management.clearMode=mode; StaticPopup_Show('TPNH_CLEAR_NAMES') end)
+management:SetScript('OnShow',function() refreshNames() end)
+commandsWindow=window('TPNHCommandsWindow',490,455,'Commands')
+local lines={
+ '/tpnh [config | settings] - Toggle settings',
+ '/tpnh manage - Manage saved names',
+ '/tpnh help | commands - Show this list',
+ '/tpnh add [name] - Hide name or target',
+ '/tpnh exclude [name] - Keep name or target visible',
+ '/tpnh remove [name] - Remove manual rules',
+ '/tpnh learn - Save selected non-player name',
+ '/tpnh list - Print saved names in chat',
+ '/tpnh enable | disable - Toggle filtering',
+ '/tpnh totems on/off - Totem filter',
+ '/tpnh pets on/off - Pet filter',
+ '/tpnh npcs on/off - Known NPC filter',
+ '/tpnh nonpvp on/off - Known enemy non-PvP filter',
+ '/tpnh status - Show filter status',
+ '/tpnh debug - Toggle debug output',
+ '/tpnh inspect - Show nameplate counts',
+ '/tpnh diagnose - Inspect matching frames'
+}
+for i,line in ipairs(lines) do local t=commandsWindow:CreateFontString(nil,'OVERLAY','GameFontHighlight'); t:SetPoint('TOPLEFT',commandsWindow,'TOPLEFT',24,-48-(i-1)*22); t:SetText(line) end
+button(panel,'Manage Names',145,24,-310,function() management:Show() end)
+button(panel,'Commands',145,185,-310,function() commandsWindow:Show() end)
